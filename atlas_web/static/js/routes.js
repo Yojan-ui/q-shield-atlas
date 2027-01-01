@@ -14,6 +14,7 @@ export const ROUTES = [
   { name: "migration", path: "/w/:ws/migration", title: "Migration", view: "migration", auth: true, rail: 9, label: "Migration", short: "Move", group: "more", camera: "migration" },
   { name: "bench", path: "/w/:ws/bench", title: "Benchmark", view: "bench", auth: true, rail: 10, label: "Benchmark", short: "Bench", group: "more", camera: "settings" },
   { name: "glossary", path: "/glossary", title: "Glossary", view: "glossary", rail: 11, label: "Glossary", short: "Terms", group: "more", camera: "void" },
+  { name: "energy", path: "/energy", title: "Solar microgrid", view: "energy", public: true, rail: 12, label: "Solar microgrid", short: "Energy", group: "more", camera: "energy" },
   { name: "asset", path: "/w/:ws/asset/:assetId", title: "Asset", view: "asset", auth: true, camera: "asset" },
   { name: "new-workspace", path: "/settings/new-workspace", title: "Scan your own repo", view: "newws", auth: true, camera: "settings" },
   { name: "users", path: "/settings/users", title: "Users", view: "users", auth: true, role: "admin", camera: "settings" },

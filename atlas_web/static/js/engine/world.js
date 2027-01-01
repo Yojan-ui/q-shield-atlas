@@ -16,6 +16,7 @@ export const POSES = {
   detect: { pos: [0, 14, 22], at: [0, 2, 0] }, schedule: { pos: [-12, 8, 16], at: [0, 3, -4] }, handshakes: { pos: [0, 3, 14], at: [0, 1, 0] },
   ledger: { pos: [0, 6, 18], at: [0, 5, 0] }, qaoa: { pos: [10, 8, 12], at: [0, 2, 0] }, asset: { pos: [6, 4, 8], at: [0, 0, 0] },
   settings: { pos: [0, 20, 30], at: [0, 0, -6] }, migration: { pos: [-14, 6, 15], at: [0, 0.5, 0] }, void: { pos: [0, 0, 9], at: [0, 0, 0] },
+  energy: { pos: [7, 5, 10], at: [0, 1, 0] },
 };
 
 export function createWorld(host) {

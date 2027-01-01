@@ -9,15 +9,18 @@ every other non-API GET returns index.html so client routes deep-link and refres
 import gzip
 import hashlib
 import hmac
+import http.client
 import json
 import posixpath
 import re
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import traceback
+from email import errors as mail_errors
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -46,6 +49,14 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' 
        "font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 JSON_MAX = 1 << 20
 SESSION_COOKIE, CSRF_COOKIE = "atlas_session", "atlas_csrf"
+SSE_RECHECK_S = 2  # an open event stream ends at most about this long after its login does
+# Body bytes no route read (refused requests): skip up to DRAIN_MAX of them within DRAIN_S and keep the connection,
+# otherwise close it, discarding input for up to LINGER_S so that a client still sending can read the answer.
+DRAIN_MAX, DRAIN_S, LINGER_S, LINGER_IDLE_S = JSON_MAX, 2, 10, 2
+UNKNOWN_LENGTH = sys.maxsize
+# header lines the parser skipped or stopped at: a length or Transfer-Encoding may be hidden behind them
+HEADER_DEFECTS = (mail_errors.MissingHeaderBodySeparatorDefect, mail_errors.FirstHeaderLineIsContinuationDefect,
+                  mail_errors.MisplacedEnvelopeHeaderDefect, mail_errors.InvalidHeaderDefect)
 
 
 class ApiError(Exception):
@@ -247,14 +258,91 @@ def tamper_demo(ws, index: int | None) -> dict:
 
 # ---------------- request handler ----------------
 
+class RequestHeaders(http.client.HTTPMessage):
+    """Headers only: the parser must not treat a multipart or message Content-Type as a mail body, so that any line
+    it leaves over stays visible in the payload. Routes read headers.get("Content-Type")."""
+
+    def get_content_type(self):
+        return "text/plain"
+
+
 def make_handler(app: App):
     class Handler(BaseHTTPRequestHandler):
         server_version = "atlas_web"
         sys_version = ""
         protocol_version = "HTTP/1.1"
+        MessageClass = RequestHeaders
+
+        _left = 0  # bytes of the current request's body not read yet
 
         def log_message(self, *a):
             pass
+
+        # ----- request body: the only code that knows where a request ends -----
+        def parse_request(self):
+            self._left = 0
+            return super().parse_request() and self._body_ok()
+
+        def handle_expect_100(self):
+            return self._body_ok() and super().handle_expect_100()
+
+        def _body_ok(self) -> bool:
+            """Set the body length from the headers, or refuse the request (RFC 9112 section 6) and close."""
+            lengths, status = self.headers.get_all("Content-Length") or [], 400
+            if self.headers.get("Transfer-Encoding") is not None:
+                status, message = 501, "Transfer-Encoding is not supported; send Content-Length"
+            elif self.headers.get_payload() or any(isinstance(d, HEADER_DEFECTS) for d in self.headers.defects):
+                # a payload means that a bare CR ended the headers early for the parser
+                message = "malformed header line"
+            elif len(lengths) > 1 or (lengths and not re.fullmatch(r"[0-9]{1,15}", lengths[0].strip(" \t"))):
+                message = "Content-Length must be one non-negative decimal number"
+            else:
+                self._left = int(lengths[0]) if lengths else 0
+                return True
+            self._left = UNKNOWN_LENGTH
+            self.send_error_json(status, "bad_framing", message)
+            return False
+
+        def read_body(self, n: int) -> bytes:
+            data = self.rfile.read(min(n, self._left))
+            self._left -= len(data)
+            if data and not self._left and self.__dict__.get("_user") and not self.login_unchanged():
+                raise ApiError(401, "unauthenticated", "your sign-in ended while the request was being sent")
+            return data
+
+        def _drain(self) -> None:
+            """After the answer: skip the unread body, so that it is not parsed as the next request, or close."""
+            if not self._left or self.close_connection:
+                return
+            if self._left > DRAIN_MAX:
+                self.close_connection = True
+                return
+            end = time.monotonic() + DRAIN_S
+            try:
+                while self._left and (wait := end - time.monotonic()) > 0:
+                    self.connection.settimeout(wait)
+                    data = self.rfile.read1(min(self._left, 1 << 16))
+                    if not data:
+                        break
+                    self._left -= len(data)
+                self.connection.settimeout(self.timeout)
+            except OSError:  # includes the timeout
+                pass
+            if self._left:
+                self.close_connection = True
+
+        def finish(self):
+            if self._left:  # closing with unread input resets the connection, which can destroy the answer on its way
+                end = time.monotonic() + LINGER_S
+                try:
+                    self.connection.shutdown(socket.SHUT_WR)
+                    while (left := end - time.monotonic()) > 0:
+                        self.connection.settimeout(min(left, LINGER_IDLE_S))
+                        if not self.connection.recv(1 << 16):
+                            break
+                except OSError:
+                    pass
+            super().finish()
 
         # ----- plumbing -----
         def _headers(self, code, ctype, length, extra=None):
@@ -271,6 +359,8 @@ def make_handler(app: App):
                 self.send_header("Content-Security-Policy", CSP)
             for k, v in (extra or []):
                 self.send_header(k, v)
+            if self._left > DRAIN_MAX:
+                self.send_header("Connection", "close")
             self.end_headers()
 
         def send_body(self, code, body: bytes, ctype, extra=None):
@@ -318,6 +408,10 @@ def make_handler(app: App):
                 self._user = app.store.session(self.cookies().get(SESSION_COOKIE))
             return self._user
 
+        def login_unchanged(self) -> bool:
+            """The login this request started with still exists (True for a visitor who had none)."""
+            return app.store.session(self.cookies().get(SESSION_COOKIE)) == self.user()
+
         def need(self, role: str) -> dict:
             u = self.user()
             if not u:
@@ -337,13 +431,16 @@ def make_handler(app: App):
                 raise ApiError(403, "bad_origin", "cross-origin request refused")
 
         def body_json(self) -> dict:
-            n = int(self.headers.get("Content-Length") or 0)
+            n = self._left
             if n > JSON_MAX:
                 raise ApiError(413, "too_large", "request body too large")
             if n and "application/json" not in (self.headers.get("Content-Type") or ""):
                 raise ApiError(415, "json_required", "send application/json")
+            raw = self.read_body(n)
+            if len(raw) < n:
+                raise ApiError(400, "short_body", "the request body is shorter than its Content-Length")
             try:
-                data = json.loads(self.rfile.read(n) or b"{}")
+                data = json.loads(raw or b"{}")
             except ValueError:
                 raise ApiError(400, "bad_json", "request body is not valid JSON") from None
             if not isinstance(data, dict):
@@ -367,6 +464,13 @@ def make_handler(app: App):
             self._dispatch("DELETE")
 
         def _dispatch(self, method):
+            self.__dict__.pop("_user", None)  # one handler serves a whole connection: look the login up for each request
+            try:
+                self._route(method)
+            finally:
+                self._drain()
+
+        def _route(self, method):
             url = urlsplit(self.path)
             path = unquote(url.path)
             self.query = {k: v[-1] for k, v in parse_qs(url.query).items()}
@@ -434,6 +538,8 @@ def make_handler(app: App):
             if route == ("GET", "events"):
                 ws = self.workspace(self.query.get("ws", "demo"))
                 return self.file_events(ws)
+            if parts[:1] == ["energy"]:  # /energy page: public reads; writes need operator + CSRF (checked in energy())
+                return self.energy(method, parts[1:])
             if method != "GET":
                 self.check_csrf(self.need("viewer"))
             if route == ("GET", "preflight"):
@@ -483,6 +589,28 @@ def make_handler(app: App):
             if parts[:1] == ["workspaces"]:
                 return self.workspaces(method, parts[1:])
             raise ApiError(404, "not_found", f"no API route {method} {path}")
+
+        def energy(self, method, rest):
+            from . import energy
+
+            if method != "GET":  # signs into a ledger and creates files: same checks as every other operator route
+                self.check_csrf(self.need("operator"))
+            try:
+                if method == "GET" and rest == ["forecast"]:
+                    return self.send_json(200, energy.forecast())
+                if method == "GET" and rest == ["session"]:
+                    return self.send_json(200, energy.latest_session())
+                if method == "POST" and rest in (["decision"], ["session"]):
+                    # only the page writes here, so also require a same-origin browser request with a JSON body
+                    if not self.headers.get("Origin"):
+                        raise ApiError(403, "bad_origin", "energy writes need a same-origin browser request")
+                    if "application/json" not in (self.headers.get("Content-Type") or ""):
+                        raise ApiError(415, "json_required", "send application/json")
+                    b = self.body_json()
+                    return self.send_json(201, energy.decision(b) if rest == ["decision"] else energy.save_session(b))
+            except energy.EnergyError as e:
+                raise ApiError(e.status, e.code, e.message) from None
+            raise ApiError(404, "not_found", "energy routes: GET forecast, GET session, POST decision, POST session")
 
         def auth(self, action):
             if action == "login":
@@ -792,7 +920,7 @@ def make_handler(app: App):
         def upload(self, ws):
             if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/zip":
                 raise ApiError(415, "zip_required", "send the archive as an application/zip request body")
-            n = int(self.headers.get("Content-Length") or 0)
+            n = self._left
             lim = limits()
             if n <= 0:
                 raise ApiError(411, "length_required", "Content-Length is required")
@@ -801,7 +929,7 @@ def make_handler(app: App):
             with tempfile.NamedTemporaryFile(dir=ws.root, suffix=".zip") as tmp:
                 left = n
                 while left:
-                    chunk = self.rfile.read(min(left, 1 << 16))
+                    chunk = self.read_body(1 << 16)
                     if not chunk:
                         raise ApiError(400, "short_body", "upload ended early")
                     tmp.write(chunk)
@@ -829,11 +957,16 @@ def make_handler(app: App):
                 r = load_results(ws)
                 return file_stamp(ws.results), file_stamp(ledger_path(ws, r))
             last, ping = stamp(), time.monotonic()
+            checked = ping
             heartbeat = float(self.query.get("heartbeat", 15)) if self.query.get("heartbeat", "").replace(".", "").isdigit() else 15
             heartbeat = min(max(heartbeat, 0.2), 15)
             try:
                 self._sse("hello", {"workspace": ws.id})
                 while True:
+                    if time.monotonic() - checked >= SSE_RECHECK_S:
+                        if not self.login_unchanged():
+                            return
+                        checked = time.monotonic()
                     cur = stamp()
                     if cur != last:
                         changed = [n for n, a, b in zip(("results", "ledger"), last, cur) if a != b]
@@ -862,12 +995,24 @@ def make_handler(app: App):
                 return
             self._sse_start()
             after = int(self.headers.get("Last-Event-ID", -1)) + 1 if (self.headers.get("Last-Event-ID") or "").isdigit() else 0
+            checked = ping = time.monotonic()
             try:
                 while True:
-                    evs = run.wait(after, 15)
-                    if not evs:
+                    last = run.events[-1:]  # not run.status: the runner sets that before it emits run_end
+                    if last and last[0]["type"] == "run_end" and after > last[0]["seq"]:
+                        return  # the client already has everything
+                    evs = run.wait(after, SSE_RECHECK_S)
+                    now = time.monotonic()
+                    if now - checked >= SSE_RECHECK_S:
+                        if not self.login_unchanged():
+                            return
+                        checked = now
+                    if evs:
+                        ping = now
+                    elif now - ping >= 15:
                         self.wfile.write(b": heartbeat\n\n")
                         self.wfile.flush()
+                        ping = now
                     for ev in evs:
                         self._sse(ev["type"], ev, ev["seq"])
                         after = ev["seq"] + 1
