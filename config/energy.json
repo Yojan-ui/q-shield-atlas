@@ -1,0 +1,23 @@
+{
+  "label": "Solar microgrid page (/energy). Venue location and assumptions; nothing here is a measurement.",
+  "venue": {
+    "note": "Set the venue's latitude/longitude (decimal degrees). While they are null the forecast route answers 'not configured' and no plan is sent.",
+    "name": null,
+    "lat": null,
+    "lon": null
+  },
+  "forecast": {
+    "source": "Open-Meteo forecast API (free, no key)",
+    "hours": 12,
+    "cache_s": 600
+  },
+  "assumptions": {
+    "note": "Assumptions, shown on the page as assumptions. Change them here.",
+    "little_sun_wh_per_m2": 1500,
+    "little_sun_note": "If the forecast's summed shortwave radiation over the next 12 h is below this (Wh/m², i.e. sum of hourly W/m²), the page asks the device to hold FLEXIBLE off.",
+    "battery_curve_note": "Battery % estimate: linear between these resting-voltage points for one Li-ion cell. Under load the voltage sags, so the % reads low while loads run.",
+    "battery_curve": [[3.0, 0], [3.3, 5], [3.5, 15], [3.6, 30], [3.7, 50], [3.8, 65], [3.9, 78], [4.0, 88], [4.1, 95], [4.2, 100]],
+    "firmware_thresholds_v": {"flexible_off": 3.5, "critical_off": 3.3, "restore": 3.7},
+    "firmware_thresholds_note": "Copied from hardware/esp32-meter/esp32-meter.ino (the device enforces them; the page only colours the battery with them)."
+  }
+}
